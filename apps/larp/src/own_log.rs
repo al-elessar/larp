@@ -181,10 +181,17 @@ fn redirect(file: std::fs::File) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // The `path` tests give it Windows paths (`D:\...`), which only
+    // Windows reads as a folder and a file; off Windows a run keeps no log.
+    #[cfg(windows)]
     use super::Stream::{Console, Elsewhere, Missing};
-    use super::{Pointed, Which, create, path, point_both};
+    #[cfg(windows)]
+    use super::path;
+    use super::{Pointed, Which, create, point_both};
+    #[cfg(windows)]
     use std::path::Path;
 
+    #[cfg(windows)]
     #[test]
     fn a_run_started_from_bin_in_a_console_keeps_logs_play_log() {
         for exe in [r"D:\Games\Larp\bin\larp.exe", r"D:\Games\Larp\BIN\larp.exe"] {
@@ -196,6 +203,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_run_with_no_standard_handles_keeps_logs_play_log_too() {
         // Started detached from any console: the lines would go nowhere.
@@ -206,6 +214,7 @@ mod tests {
         assert_eq!(path(Missing, Console, exe).as_deref(), log);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_launcher_or_user_redirect_is_left_alone() {
         let exe = Path::new(r"D:\Games\Larp\bin\larp.exe");
@@ -218,6 +227,7 @@ mod tests {
         assert_eq!(path(Missing, Elsewhere, exe), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn no_log_file_outside_a_package_bin_folder() {
         assert_eq!(path(Console, Console, Path::new(r"D:\src\larp\target\release\larp.exe")), None);
