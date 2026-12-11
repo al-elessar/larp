@@ -6,6 +6,9 @@ use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
     lines: Vec<String>,
+    /// The file is there but was not read ([`File::unread`]): these lines
+    /// are not its own, so they are not written over it.
+    pub(super) unread: bool,
 }
 
 /// One `key = value` line: its number (from 1), the key and the value,
@@ -97,6 +100,16 @@ impl File {
                     None => l.to_owned(),
                 })
                 .collect(),
+            unread: false,
+        }
+    }
+
+    /// A file that is there but could not be read: no lines, and not to be
+    /// written until it is read.
+    pub(super) fn unread() -> File {
+        File {
+            lines: Vec::new(),
+            unread: true,
         }
     }
 

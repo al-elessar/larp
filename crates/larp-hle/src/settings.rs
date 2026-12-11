@@ -193,6 +193,23 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// [`load`] found no settings file and wrote one: the first start of a new
 /// install ([`recommend::offer`] asks then).
 static FRESH: AtomicBool = AtomicBool::new(false);
+/// Whether the state's text is the settings file's, so that writing it
+/// back keeps what the file holds. A file [`load`] could not read
+/// ([`file::File::unread`]) is read again: once it reads, its text is taken
+/// (the options keep this run's values) and the change goes into it; while
+/// it does not, nothing is written over it.
+fn file_in_hand(s: &mut State) -> bool {
+    if !s.file.unread {
+        return true;
+    }
+    match read_text(&s.path) {
+        Ok(text) => s.file = file::File::parse(&text),
+        // Gone since: written anew.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => s.file.unread = false,
+        Err(_) => return false,
+    }
+    true
+}
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -752,13 +769,17 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
-pub fn load(path: PathBuf) {
-    let text = match read_text(&path) {
+/// The settings file as [`load`] finds it: read, or written with its
+/// defaults when there is none. A file that is there but cannot be read
+/// (another program holds it, no right to read it) is
+/// [`file::File::unread`], which a change in the menu does not write over.
+fn start_file(path: &Path) -> file::File {
+    let text = match read_text(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             FRESH.store(true, Ordering::Relaxed);
-            match save(&path, &text) {
+            match save(path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
                     path.display()
@@ -772,10 +793,10 @@ pub fn load(path: PathBuf) {
         }
         Err(e) => {
             tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
+                "settings: {} not read ({e}), the defaults are used; the menu does not write it until it can be read",
                 path.display()
             );
-            String::new()
+            return file::File::unread();
         }
     };
     // Read lossily: a menu change saves the file as UTF-8, and such a byte
@@ -789,7 +810,11 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    let file = file::File::parse(&text);
+    file::File::parse(&text)
+}
+
+pub fn load(path: PathBuf) {
+    let file = start_file(&path);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -2092,5 +2117,65 @@ mod tests {
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
             None
         );
+    }
+}
+
+/// A settings file that exists but cannot be read at start is not replaced
+/// by the menu's next change.
+#[cfg(all(test, windows))]
+mod unread_tests {
+    use larp_game::settings::SETTINGS;
+
+    use super::{Opt, State, menu, start_file};
+
+    #[test]
+    fn a_settings_file_not_read_at_start_is_not_overwritten_by_a_change() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("larp-settings-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        let original = "[layer]\npipeline_cache_dir = D:\\pso ; mine\n\n[picture]\ntaa = default\n";
+        std::fs::write(&path, original).unwrap();
+        // Held with no sharing: the read at start fails.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let mut s = State {
+            path: path.clone(),
+            file: start_file(&path),
+            opts: SETTINGS
+                .iter()
+                .map(|def| Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        // Not live, so a `taa` change waits for the next start: no global
+        // of the settings is touched.
+        let taa = SETTINGS.iter().position(|d| d.key == "taa").unwrap();
+        menu::change(&mut s, taa, Some(1));
+        drop(held);
+        let kept = std::fs::read_to_string(&path).unwrap();
+        // Once it can be read, a change goes into its own text.
+        menu::change(&mut s, taa, Some(2));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, original, "the unread file was replaced");
+        assert!(
+            text.contains("pipeline_cache_dir = D:\\pso ; mine"),
+            "{text}"
+        );
+        assert!(text.contains("taa = 2"), "{text}");
     }
 }

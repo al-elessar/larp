@@ -912,10 +912,17 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = if super::file_in_hand(s) {
+        s.file.set(def.key, text, def.page);
+        match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        }
+    } else {
+        format!(
+            "not written to {} (it could not be read, and writing would replace it)",
+            s.path.display()
+        )
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
