@@ -31,7 +31,13 @@ fn sanitize_text(input: &str) -> String {
         {
             continue;
         }
-        let path = input[i..].trim_start_matches(sep);
+        let mut path = input[i..].trim_start_matches(sep);
+        // Fedora Atomic desktops (Silverblue, Bazzite) keep homes in /var/home.
+        if let Some((var, rest)) = path.split_once(sep)
+            && var.eq_ignore_ascii_case("var")
+        {
+            path = rest.trim_start_matches(sep);
+        }
         let Some(end) = path.find(sep) else { continue };
         let root = &path[..end];
         if !root.eq_ignore_ascii_case("Users") && !root.eq_ignore_ascii_case("home") {
@@ -79,6 +85,29 @@ mod redaction_tests {
             assert_eq!(sanitize_text(input), expected);
             assert_eq!(sanitize_text(expected), expected);
         }
+    }
+
+    /// Fedora Atomic desktops (Silverblue, Kinoite, Bazzite) keep home
+    /// folders under `/var/home`, seen by Wine as `Z:\var\home`.
+    #[test]
+    fn masks_home_folders_under_var() {
+        for (input, expected) in [
+            (
+                "/var/home/host-user/.local/share/Steam/x",
+                "/var/home/<user>/.local/share/Steam/x",
+            ),
+            (r"Z:\var\home\host-user\game", r"Z:\var\home\<user>\game"),
+            (
+                r#"{"dir":"Z:\\var\\home\\host-user\\x"}"#,
+                r#"{"dir":"Z:\\var\\home\\<user>\\x"}"#,
+            ),
+        ] {
+            assert_eq!(sanitize_text(input), expected);
+            assert_eq!(sanitize_text(expected), expected);
+        }
+        // Other folders under /var are not profiles.
+        let input = "/var/lib/flatpak/app /var/homes/x/y /var/home";
+        assert_eq!(sanitize_text(input), input);
     }
 
     #[test]
