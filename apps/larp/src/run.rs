@@ -404,10 +404,17 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
 /// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
 /// trimmed, as `LARP_PRELOAD` is: cmd's `set LARP_KEEP_GRAPHICS_PIPELINES=1 && ...`
 /// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
-/// still off, and is now said.
+/// still off, and is now said. The setting is read as the file's other
+/// options are: in any case, trimmed, `1` and `0` for `on` and `off`; any
+/// other value is off, and said.
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
     let Some(value) = env else {
-        return setting == Some("on");
+        let said = larp_core::switch::word_in(
+            "keep_graphics_pipelines in settings.ini",
+            setting.map(std::ffi::OsStr::new),
+            &["default", "off", "on", "0", "1"],
+        );
+        return matches!(said, Some("on" | "1"));
     };
     match value.to_str().map(str::trim) {
         Some("1") => true,
@@ -446,6 +453,18 @@ mod pipeline_residency_tests {
         assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+    }
+
+    /// The settings file's value is read as the file's other options are:
+    /// in any case, the spaces around it left out, `1` and `0` for on and off.
+    #[test]
+    fn the_settings_value_is_read_in_any_case() {
+        for on in ["On", "ON", " on ", "1"] {
+            assert!(keep_graphics_pipelines(None, Some(on)), "{on:?}");
+        }
+        for off in ["Off", "OFF", "0", "Default", "maybe", ""] {
+            assert!(!keep_graphics_pipelines(None, Some(off)), "{off:?}");
+        }
     }
 
     #[test]
