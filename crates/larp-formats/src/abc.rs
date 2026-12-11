@@ -24,11 +24,21 @@ pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {
 }
 
 fn read_u30(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    read_variable(bytes, at, 0x03)
+}
+
+/// An entry of the int or uint pool: an `s32` or `u32`, whose fifth byte
+/// may carry the four high bits a U30 leaves clear.
+fn read_32(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    read_variable(bytes, at, 0x0f)
+}
+
+fn read_variable(bytes: &[u8], at: &mut usize, fifth: u8) -> Option<u32> {
     let mut value = 0u32;
     for shift in (0..35).step_by(7) {
         let byte = *bytes.get(*at)?;
         *at += 1;
-        if shift == 28 && byte & 0xfc != 0 {
+        if shift == 28 && byte & !fifth != 0 {
             return None;
         }
         value |= u32::from(byte & 0x7f) << shift;
@@ -56,7 +66,7 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
             return None;
         }
         for _ in 1..count {
-            read_u30(body, &mut at)?;
+            read_32(body, &mut at)?;
         }
     }
     let doubles = read_u30(body, &mut at)?.saturating_sub(1) as usize;
@@ -715,6 +725,32 @@ mod tests {
                 "cut at {end}"
             );
         }
+    }
+
+    #[test]
+    fn int_and_uint_pool_entries_take_all_32_bits() {
+        let name: &[u8] = b"platform_xbsx.input_icons.Main_Button_30";
+        let mut abc = Abc::new();
+        abc.sprite_asset(name).unwrap();
+        let good = abc.do_abc().unwrap();
+        // Flags, empty name, version 46.16, then empty int, uint and
+        // double pools.
+        assert_eq!(&good[9..12], &[0, 0, 0]);
+        // int pool: -1 and i32::MIN; uint pool: u32::MAX and 2^30. Each is
+        // an s32 or u32 whose fifth byte uses the four bits a U30 may not.
+        let pools = [
+            3, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x80, 0x80, 0x80, 0x80, 0x08, //
+            3, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x80, 0x80, 0x80, 0x80, 0x04,
+        ];
+        let body = [&good[..9], &pools, &good[11..]].concat();
+        let renamed = rename_asset_classes(&body, &[name]).expect("32-bit pool entries parse");
+        let expected = rename_asset_classes(&good, &[name]).unwrap();
+        assert_eq!(renamed, [&good[..9], &pools, &expected[11..]].concat());
+
+        // A fifth byte past 32 bits is still refused.
+        let pools = [2, 0xff, 0xff, 0xff, 0xff, 0x1f, 0];
+        let too_wide = [&good[..9], &pools, &good[11..]].concat();
+        assert!(rename_asset_classes(&too_wide, &[name]).is_none());
     }
 
     #[test]
