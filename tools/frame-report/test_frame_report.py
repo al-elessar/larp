@@ -61,6 +61,36 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(result["present_fps"], 60.0)
         self.assertEqual(result["present_frames"], 60)
 
+    def test_wrapped_total_interval_is_rejoined(self):
+        # The marker's "total interval N us" (present_fps) must survive the same wraps as its other fields,
+        # wherever the break falls: inside "total" or "interval" ("to"/"in" are whole words elsewhere), between
+        # the number and "us", or with the field on a line of its own.
+        import textwrap
+
+        marker = ("2026-01-01T00:00:01Z times between presents over 60 frames: median 16.7, "
+                  "95th percentile 16.7, longest 16.7; change from one to the next: median 0.0 ms, "
+                  "95th percentile 0.0, largest 0.0; total interval 1000000 us")
+        fps = "60 fps, 16.7 ms/frame, 8 draws/frame; dropped per frame: 0"
+
+        def hard(line, width):
+            return [line[i:i + width] for i in range(0, len(line), width)]
+
+        def words(line, width):
+            return textwrap.wrap(line, width=width, break_long_words=True, break_on_hyphens=False)
+
+        def split_at(line, at):
+            return [line[:at], line[at:]]
+
+        cases = [(wrap.__name__, width, wrap(marker, width)) for wrap in (hard, words) for width in range(79, 260)]
+        start = marker.index("total interval")
+        cases += [("split", at, split_at(marker, at)) for at in range(max(start - 2, 79), len(marker) - 1)]
+        for kind, at, chunks in cases:
+            with self.subTest(kind=kind, at=at):
+                rows = list(frame_report.windows(chunks + [fps]))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].get("present_us"), 1000000)
+                self.assertEqual(rows[0]["p95"], 16.7)
+
     def test_color_missing_and_mismatched_windows(self):
         header = "times between presents over 3 frames: median 22, 95th percentile 23, longest 24"
         lines = [

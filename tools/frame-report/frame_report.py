@@ -80,13 +80,13 @@ _CONTINUATION_FRAGMENTS = (
     "ms/frame", "ms preparing", "draws/frame", "dropped per frame:",
     "per frame over", "graphics queue", "compute queue", "a submission not yet sent",
     "a submission sent and not begun", "behind a wait for the copy queue", "ray-tracing structure builds",
-    "the card's own in use", "of a budget of", "the PC's shared with the card in use", "MB of",
+    "the card's own in use", "of a budget of", "the PC's shared with the card in use", "MB of", "total interval",
 )
 _WORD_ENDINGS = frozenset({
     "a", "and", "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
     "frames", "from", "graphics", "in", "largest", "longest", "median", "memory", "ms", "next", "not", "of", "one",
     "over", "own", "per", "percentile", "presents", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
-    "submission", "system", "the", "to", "use", "wait", "with", "yet", "mb",
+    "submission", "system", "the", "to", "total", "interval", "use", "wait", "with", "yet", "mb",
 })
 
 
@@ -115,6 +115,11 @@ def _incomplete(line):
                 or any(number(timing, key + r" ([\d.]+)") is None for key in ("median", "95th percentile", "longest"))):
             return True
         if sep and number(changes, r"95th percentile ([\d.]+)") is None:
+            return True
+        # A begun "; total interval N us" (present_fps) owes the rest of it, wherever the wrap cut it.
+        tail = line.rpartition("; ")[2]
+        if "; " in line and tail and ("total interval ".startswith(tail)
+                                       or re.fullmatch(r"total interval \d+(?: u?)?", tail)):
             return True
     if "card's time by what ran" in line:
         if (number(line, r"per frame over (\d+) frames") is None
