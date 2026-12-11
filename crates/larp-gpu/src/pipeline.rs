@@ -866,12 +866,16 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
 }
 
 /// Bytes of a subobject the reader uses, excluding its trailing alignment.
-/// Blend and sample-description subobjects are padded to 8 bytes for the next
-/// subobject, but the final subobject need not include that padding.
+/// Blend, sample-description and depth-stencil 1 subobjects are padded to 8
+/// bytes for the next subobject, but the final subobject need not include
+/// that padding.
 fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
     let data_size = match kind {
         8 => std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>(),
         17 => std::mem::size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(),
+        21 => {
+            std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC1>()
+        }
         _ => return padded_size,
     };
     4 + data_size
@@ -1171,5 +1175,37 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    /// Depth-stencil 1 is the third padded subobject: its type and 56-byte
+    /// `D3D12_DEPTH_STENCIL_DESC1` are 60 bytes, padded to 64. A stream that
+    /// ends with one may leave out the tail, as with blend and sample
+    /// description.
+    #[test]
+    fn a_final_depth_stencil1_subobject_may_omit_its_padding() {
+        // A topology subobject (8 bytes), then depth-stencil 1 to the end of
+        // the stream: 68 bytes without the tail, 72 with it.
+        #[repr(align(8))]
+        struct Backing([u8; 72]);
+        for size in [68usize, 72] {
+            let mut backing = Backing([0u8; 72]);
+            backing.0[0..4].copy_from_slice(&14u32.to_le_bytes()); // primitive topology
+            backing.0[4..8].copy_from_slice(&3u32.to_le_bytes()); // triangles
+            backing.0[8..12].copy_from_slice(&21u32.to_le_bytes()); // depth-stencil 1
+            backing.0[12..16].copy_from_slice(&1u32.to_le_bytes()); // DepthEnable
+            let desc = StreamDesc { size, stream: backing.0.as_ptr() };
+            let mut out = std::ptr::null();
+            let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out);
+            assert_eq!(
+                hr, 0,
+                "a {size}-byte stream ending in depth-stencil 1: expected S_OK"
+            );
+            assert!(!out.is_null());
+            assert_eq!(release(out), 0);
+        }
+        assert_eq!(subobject_data_size(21, 64), 60);
+        // Part of the tail is still not enough.
+        assert_eq!(subobject_end(8, 64, 60, 70), None);
+        assert_eq!(subobject_end(8, 64, 60, 67), None);
     }
 }
