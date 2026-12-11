@@ -293,5 +293,53 @@ class ProcfsParserTests(unittest.TestCase):
             self.assertTrue(output.with_name("esrch.summary.json").is_file())
 
 
+    def test_a_failed_smaps_read_keeps_the_last_good_sample_and_its_age(self):
+        # MEMORY_PRESSURE_LINUX.md: smaps_age_sec is the age of the last
+        # successful smaps_rollup sample.
+        with tempfile.TemporaryDirectory(prefix="larp-procfs-smaps-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            process = self._write_proc_fixture(root)
+            output = Path(temp) / "smaps.csv"
+            original_read_text = Path.read_text
+            smaps_reads = 0
+
+            def read_text(path, *args, **kwargs):
+                nonlocal smaps_reads
+                if path == process / "smaps_rollup":
+                    smaps_reads += 1
+                    if smaps_reads > 1:
+                        raise PermissionError(errno.EACCES, "Permission denied")
+                return original_read_text(path, *args, **kwargs)
+
+            class FakeClock:
+                def __init__(self):
+                    self.now = 100.0
+
+                def monotonic(self):
+                    return self.now
+
+                def sleep(self, seconds):
+                    self.now += seconds
+
+            clock = FakeClock()
+            with patch.object(Path, "read_text", new=read_text), patch.object(
+                sampler.time, "monotonic", clock.monotonic
+            ), patch.object(sampler.time, "sleep", clock.sleep):
+                sampler.run_capture(
+                    1234, output, duration_sec=0.75, interval_sec=0.25,
+                    smaps_interval_sec=0.25, proc_root=root,
+                )
+
+            with output.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertGreaterEqual(len(rows), 3)
+            self.assertGreater(smaps_reads, 1)
+            for row in rows:
+                self.assertEqual(row["smaps_pss_bytes"], str(2048 * 1024))
+            ages = [float(row["smaps_age_sec"]) for row in rows]
+            self.assertEqual(ages[0], 0.0)
+            self.assertTrue(all(later > earlier for earlier, later in zip(ages, ages[1:])), ages)
+
 if __name__ == "__main__":
     unittest.main()

@@ -334,6 +334,7 @@ def run_capture(
     summary_path = output.with_name(f"{output.stem}.summary.json")
     started_at = time.monotonic()
     last_smaps_at: float | None = None
+    last_smaps_try: float | None = None
     smaps: dict[str, int | None] | None = None
     previous_vmstat: dict[str, int | None] | None = None
     previous_at: float | None = None
@@ -351,9 +352,13 @@ def run_capture(
             elapsed = now - started_at
             if elapsed >= duration_sec and sample_count:
                 break
-            if last_smaps_at is None or now - last_smaps_at >= smaps_interval_sec:
-                smaps = parse_smaps_rollup(_read_text(proc_root / str(pid) / "smaps_rollup"))
-                last_smaps_at = now
+            if last_smaps_try is None or now - last_smaps_try >= smaps_interval_sec:
+                last_smaps_try = now
+                fresh = parse_smaps_rollup(_read_text(proc_root / str(pid) / "smaps_rollup"))
+                # A failed read keeps the last good sample, which smaps_age_sec dates.
+                if any(value is not None for value in fresh.values()):
+                    smaps = fresh
+                    last_smaps_at = now
             try:
                 row, current_vmstat, sampled_at = collect_sample(
                     pid,
