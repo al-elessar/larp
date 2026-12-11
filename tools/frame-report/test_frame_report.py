@@ -117,6 +117,28 @@ class FrameTests(unittest.TestCase):
         ])
         self.assertEqual(frame_report.summarize(rows)["end"], rows[-1]["utc"])
 
+    def test_hard_break_inside_an_ordinal_or_a_known_word_gets_no_space(self):
+        # A hard break between "95" and "th", "per" and "centile" or "frame" and "s" keeps one word: a space put
+        # there by the rejoin lost the window, its change P95 or the card columns.
+        prefix = "2026-12-10T07:00:05.123456Z  INFO larp_gpu::{}: "
+        marker = (prefix.format("host") + "times between presents over 300 frames: shortest 14.9 ms, median 16.7, "
+                  "95th percentile 18.1, 99th 20.3, longest 33.4; change from one to the next: median 0.4 ms, "
+                  "95th percentile 2.1, largest 15.0")
+        fps = prefix.format("host") + "59.9 fps, 16.7 ms/frame, 4000 draws/frame; dropped per frame: 0"
+        card = (prefix.format("cardzones") + "the card's time by what ran (LARP_CARD_TIMES), per frame over 300 "
+                "frames: graphics queue 12.34 ms in 40 kinds, compute queue 1.20 ms in 3 kinds")
+        whole = list(frame_report.windows([marker, fps, card]))
+
+        def hard(line, width):
+            return [line[i:i + width] for i in range(0, len(line), width)]
+
+        # 107 and 110 break the second "95th", 123 the first, 129 "percentile", 126 the card line's "frames".
+        for width in (107, 110, 123, 126, 129):
+            with self.subTest(width=width):
+                self.assertEqual(list(frame_report.windows(hard(marker, width) + [fps] + hard(card, width))), whole)
+        self.assertEqual(whole[0]["interval_change_p95_ms"], 2.1)
+        self.assertEqual(whole[0]["gpu"], 12.34)
+
     def test_reject_bad_log_timestamp(self):
         for stamp in ["2026-01-01T00:00:00", "bad", "2026-01-01T00:00:00+03:60"]:
             line = stamp + " times between presents over 2 frames: median 1, 95th percentile 2, longest 2"

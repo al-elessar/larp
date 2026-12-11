@@ -83,9 +83,9 @@ _CONTINUATION_FRAGMENTS = (
     "the card's own in use", "of a budget of", "the PC's shared with the card in use", "MB of",
 )
 _WORD_ENDINGS = frozenset({
-    "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
+    "a", "and", "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
     "frames", "from", "graphics", "in", "largest", "longest", "median", "memory", "ms", "next", "not", "of", "one",
-    "over", "per", "percentile", "presents", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
+    "over", "own", "per", "percentile", "presents", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
     "submission", "system", "the", "to", "use", "wait", "with", "yet", "mb",
 })
 
@@ -137,7 +137,9 @@ def _join_needs_space(previous, physical):
     never fires for it. A word wrap consumes the breaking space: after ",;:" punctuation a space is owed, a
     number followed by a word owed one, and a letter boundary owed one when the previous chunk ends a whole
     word (a known ending, a contraction like "PC's", or a chunk shorter than the 79 floor a full-width break
-    cannot produce). A break inside a word or number (letter+lowercase, digit+digit) gets none.
+    cannot produce). A break inside a word or number (letter+lowercase, digit+digit) gets none, and so does a
+    break with two known pieces of one word either side of it: an ordinal's suffix ("95" and "th") or a known
+    word ("per" and "centile", "frame" and "s").
     """
     if not previous or not physical or previous[-1].isspace() or physical[0].isspace():
         return False
@@ -145,7 +147,7 @@ def _join_needs_space(previous, physical):
     if before in ",;:":
         return after.isalnum()
     if before.isdigit() and after.isalpha():
-        return True
+        return re.match(r"(?:st|nd|rd|th)\b", physical) is None
     if previous.endswith("'s") and after.isalnum():
         return True
     if after == "(" and before.isalnum():
@@ -154,6 +156,11 @@ def _join_needs_space(previous, physical):
     if before.isalpha() and after.isalnum():
         match = re.search(r"[A-Za-z][A-Za-z-]*$", previous)
         if not match:
+            return False
+        if re.search(r"\d(?:st|nd|rd|th)$", previous):
+            return True  # a whole ordinal ("95th") ends the chunk
+        head = re.match(r"[A-Za-z][A-Za-z-]*", physical)
+        if head and (match.group(0) + head.group(0)).lower() in _WORD_ENDINGS:
             return False
         return match.group(0).lower() in _WORD_ENDINGS or len(previous) < 79
     return False
