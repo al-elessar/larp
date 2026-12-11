@@ -55,9 +55,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
     // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&wide, unsafe { out_buffer(out, size) })
 }
 
 /// See [`GetModuleFileNameW`].
@@ -67,9 +65,21 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     };
     let path = wide_to_code_page(&path, CP_ACP);
     // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(&path, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&path, unsafe { out_buffer(out, size) })
+}
+
+/// The title's output buffer of `size` elements: empty for a size of 0,
+/// where Win32 lets the pointer be NULL (`_Out_writes_to_(nSize, ...)`),
+/// as `slice::from_raw_parts_mut` does not.
+///
+/// # Safety
+/// For a nonzero `size`, `out` points to `size` writable elements.
+unsafe fn out_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if size == 0 || out.is_null() {
+        return &mut [];
+    }
+    // SAFETY: the caller's contract.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 /// Converts a Windows path for an `A` API using its specified code page.
@@ -707,6 +717,26 @@ mod tests {
         assert_eq!(
             wide_to_code_page("C:\\Larp\\café.exe", 1252),
             b"C:\\Larp\\caf\xe9.exe"
+        );
+    }
+
+    /// The size query `GetModuleFileName(module, NULL, 0)`: Win32 allows a
+    /// NULL buffer when its size is 0, so nothing is written and 0 comes
+    /// back. A slice cannot be made from NULL, not even an empty one.
+    #[test]
+    fn module_filename_takes_a_null_buffer_of_size_zero() {
+        const BASE: usize = 0x7E5A_0000;
+        crate::runtime::set_image_path(BASE, std::path::Path::new(r"C:\t\game.exe"));
+        let module = BASE as *mut std::ffi::c_void;
+        let w = super::GetModuleFileNameW(module, std::ptr::null_mut(), 0);
+        let a = super::GetModuleFileNameA(module, std::ptr::null_mut(), 0);
+        let mut buffer = [0u16; 64];
+        let n = super::GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32);
+        crate::runtime::forget_image(BASE);
+        assert_eq!((w, a), (0, 0));
+        assert_eq!(
+            String::from_utf16_lossy(&buffer[..n as usize]),
+            r"C:\t\game.exe"
         );
     }
 
