@@ -78,6 +78,11 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Its share of the work of its batch, for the progress bar: added to
+    /// when it is queued ([`Queue::push`], [`pipeline_weight`]), taken when
+    /// it is made ([`finished`]). Added to, not set: released and asked for
+    /// again, it can be queued anew before the worker that made it counts it.
+    weight: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -112,6 +117,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             base: None,
+            weight: AtomicU64::new(0),
         }
     }
 
@@ -133,6 +139,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             base: Some(base.clone()),
+            weight: AtomicU64::new(0),
         }
     }
 
@@ -1592,7 +1599,7 @@ fn make_here(p: &Pending) {
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -2081,8 +2088,16 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// The weights ([`pipeline_weight`]) of the pipelines in [`FINISHED`], and
+/// of those queued and not made yet ([`WAITING`]).
+static FINISHED_WEIGHT: AtomicU64 = AtomicU64::new(0);
+static WAITING_WEIGHT: AtomicU64 = AtomicU64::new(0);
+
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
+    let weight = p.weight.swap(0, Ordering::Relaxed);
+    FINISHED_WEIGHT.fetch_add(weight, Ordering::Relaxed);
+    WAITING_WEIGHT.fetch_sub(weight, Ordering::Relaxed);
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -2202,10 +2217,11 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_weight_from = FINISHED_WEIGHT.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, u16)> = None;
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
@@ -2238,6 +2254,8 @@ fn progress() {
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
+            let weight_made = FINISHED_WEIGHT.load(Ordering::Relaxed).saturating_sub(batch_weight_from);
+            let weight_of = weight_made + WAITING_WEIGHT.load(Ordering::Relaxed);
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
@@ -2307,6 +2325,7 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
+                    batch_weight_from = FINISHED_WEIGHT.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
@@ -2317,9 +2336,10 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            let filled = progress_filled(made, of, weight_made, weight_of, loading_cache);
+            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, filled)) {
+                shown = Some((made, of, filled));
+                crate::overlay::show_at_top(progress_panel(made, of, filled, loading_cache));
             }
         }
     });
@@ -2329,16 +2349,46 @@ fn progress() {
     }
 }
 
+/// What one new shader costs the host driver, in pipelines made with shaders
+/// it has compiled already: NVIDIA, cold cache, 5.0 s for a pipeline with a
+/// new mesh and pixel shader, 37 ms with both compiled ([`Queue::pop_graphics`]),
+/// so (5,000 - 37) / 2 / 37 = 67.
+const NEW_SHADER_WEIGHT: u64 = 67;
+
+/// A pipeline's share of its batch's work ([`Pending::weight`]): one, and
+/// [`NEW_SHADER_WEIGHT`] for each of its shaders no pipeline queued before
+/// it had. The driver compiles a shader at the first pipeline with it, so
+/// on an empty cache the few thousand pipelines that bring new shaders are
+/// most of the work, and the tens of thousands of variants after them take
+/// seconds: counted one each, a batch of 60,621 still had 57,981 left after
+/// eleven minutes of eight busy workers, and 5,989 thirty seconds later
+/// (v1.3.1-rc.4, #4508).
+fn pipeline_weight(new_shaders: usize) -> u64 {
+    1 + NEW_SHADER_WEIGHT * new_shaders as u64
+}
+
+/// How full the progress bar is, of `u16::MAX`: the batch's weight made
+/// ([`pipeline_weight`]) while pipelines are compiled; the pipelines made
+/// while they are loaded from their blobs, where a new shader costs nothing
+/// more.
+fn progress_filled(made: u64, of: u64, weight_made: u64, weight_of: u64, loading_cache: bool) -> u16 {
+    let (done, all) = if loading_cache || weight_of == 0 { (made, of) } else { (weight_made, weight_of) };
+    if all == 0 {
+        u16::MAX
+    } else {
+        (u128::from(done.min(all)) * u128::from(u16::MAX) / u128::from(all)) as u16
+    }
+}
+
 /// The progress panel: the count, and a bar under it, the panel widened
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+fn progress_panel(made: u64, of: u64, filled: u16, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = larp_core::i18n::text(key);
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
     Panel {
         columns: COLUMNS,
         rows: vec![
@@ -2471,6 +2521,9 @@ struct Queue {
     /// Of those, the ones the first pipeline is still being made with, and
     /// by which worker: until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
+    /// Every shader of a pipeline ever queued: the first pipeline queued
+    /// with one carries its compile in its weight ([`pipeline_weight`]).
+    known: BTreeSet<usize>,
 }
 
 impl Queue {
@@ -2481,6 +2534,7 @@ impl Queue {
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
+            known: BTreeSet::new(),
         }
     }
 
@@ -2497,6 +2551,10 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if prev == NOT_QUEUED {
+            let new_shaders = p.stage_keys().filter(|&k| self.known.insert(k)).count();
+            p.weight.fetch_add(pipeline_weight(new_shaders), Ordering::Relaxed);
+        }
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
@@ -2582,8 +2640,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let weight_before = p.weight.load(Ordering::Relaxed);
     if let Some(new) = queue.push(p, priority) {
         if new {
+            let added = p.weight.load(Ordering::Relaxed).saturating_sub(weight_before);
+            WAITING_WEIGHT.fetch_add(added, Ordering::Relaxed);
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
@@ -2793,7 +2854,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(&p);
                     }
                 });
             if let Err(e) = spawned {
@@ -3697,6 +3758,55 @@ mod tests {
         let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
         assert_eq!(base[0], variant[0]);
         assert_ne!(base[1], variant[1]);
+    }
+
+    #[test]
+    fn the_first_pipeline_with_a_shader_carries_its_compile() {
+        let [m1, m2] = ["m1", "m2"].map(|n| shader("mesh", n));
+        let [pa, pb] = ["pa", "pb"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a, b, c, d] = [of(&m1, &pa), of(&m1, &pa), of(&m1, &pb), of(&m2, &pb)];
+        for p in [&a, &b, &c, &d] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        let weights = [&a, &b, &c, &d].map(|p| p.weight.load(Ordering::Relaxed));
+        assert_eq!(weights, [pipeline_weight(2), pipeline_weight(0), pipeline_weight(1), pipeline_weight(1)]);
+        // Asked for later, a queued one keeps its weight: it is counted once.
+        assert_eq!(queue.push(&b, REQUESTED), Some(false));
+        assert_eq!(b.weight.load(Ordering::Relaxed), 1);
+        // Another pipeline of shaders the driver has seen weighs one.
+        let other = of(&m2, &pb);
+        assert_eq!(queue.push(&other, QUEUED), Some(true));
+        assert_eq!(other.weight.load(Ordering::Relaxed), 1);
+        // Released and asked for again before its worker counted it made,
+        // `a` holds both weights, and that count takes them all.
+        a.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert_eq!(queue.push(&a, REQUESTED), Some(true));
+        assert_eq!(a.weight.load(Ordering::Relaxed), pipeline_weight(2) + 1);
+    }
+
+    #[test]
+    fn the_bar_follows_the_compiles_not_the_count() {
+        // An empty cache as in #4508: 2,000 pipelines bring 8,000 new shaders
+        // and 58,000 variants reuse them. With those 2,000 made the count is
+        // at 3 %; the work, and the bar, are nearly done.
+        let (made, of) = (2_000, 60_000);
+        let weight_of = 2_000 * pipeline_weight(4) + 58_000 * pipeline_weight(0);
+        let weight_made = 2_000 * pipeline_weight(4);
+        let count = u32::try_from(made * u64::from(u16::MAX) / of).unwrap();
+        assert!(count < u32::from(u16::MAX) / 20);
+        let filled = progress_filled(made, of, weight_made, weight_of, false);
+        assert!(filled > u16::MAX / 10 * 9, "{filled}");
+        // Half of the new shaders made: the bar near half, the count at 1.7 %.
+        let half = progress_filled(1_000, of, 1_000 * pipeline_weight(4), weight_of, false);
+        assert!((u16::MAX / 10 * 4..u16::MAX / 10 * 5).contains(&half), "{half}");
+        // From the blobs on disk every pipeline costs alike: the count.
+        assert_eq!(progress_filled(made, of, weight_made, weight_of, true), count as u16);
+        // Done, or nothing to make, is full; never past full.
+        assert_eq!(progress_filled(of, of, weight_of, weight_of, false), u16::MAX);
+        assert_eq!(progress_filled(0, 0, 0, 0, false), u16::MAX);
+        assert_eq!(progress_filled(5, 4, 9, 8, false), u16::MAX);
     }
 
     #[test]
