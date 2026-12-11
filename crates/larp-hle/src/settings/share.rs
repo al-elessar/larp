@@ -230,10 +230,15 @@ fn not_a_value(plan: &mut Plan, name: &str, value: &str) {
 
 /// The lines with a key that comes again later left out: of a key written
 /// twice (a hand-edited file) the last line counts, whatever the section's
-/// kind, so a value is applied and counted once.
+/// kind, so a value is applied and counted once. An option's old key is
+/// the same key as its current one (`settings.ini` reads it so).
 fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
+    let key = |l: &Line| match l.section.as_str() {
+        SETTINGS_SECTION => larp_game::settings::renamed_key(&l.key).unwrap_or(&l.key).to_owned(),
+        _ => l.key.clone(),
+    };
     let mut seen = std::collections::HashSet::new();
-    let mut kept: Vec<&Line> = lines.iter().rev().filter(|l| seen.insert((l.section.as_str(), l.key.as_str()))).collect();
+    let mut kept: Vec<&Line> = lines.iter().rev().filter(|l| seen.insert((l.section.as_str(), key(l)))).collect();
     kept.reverse();
     kept
 }
@@ -950,6 +955,24 @@ mod tests {
         assert_eq!(plan.settings.len(), 1);
         assert_eq!(SETTINGS[plan.settings[0].0].key, "texture_distance_all");
         assert!(plan.ignored.is_empty());
+    }
+
+    /// An option written under its old key and its current one (a file
+    /// joined from an old export and a new one) is one option: the last
+    /// line counts and it is applied once, as `settings.ini` reads it.
+    #[test]
+    fn an_old_key_and_its_current_one_are_applied_once() {
+        for (text, value) in [
+            ("tex_lod_scale_global = 0.5\ntexture_distance_all = default\n", None),
+            ("texture_distance_all = default\ntex_lod_scale_global = 0.75\n", Some("0.75")),
+        ] {
+            let text = format!("[larp-settings]\nversion = 1\n[settings]\n{text}");
+            let plan = plan(&parse(&text).unwrap());
+            assert_eq!(plan.settings.len(), 1, "{text}");
+            let (i, pick) = plan.settings[0];
+            assert_eq!(SETTINGS[i].key, "texture_distance_all");
+            assert_eq!(pick.map(|p| SETTINGS[i].choices[p].text), value, "{text}");
+        }
     }
 
     #[test]
