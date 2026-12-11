@@ -11,23 +11,27 @@ DEFAULT_REPO = "larpcity/larp"
 
 
 def verbatim_patch_id(patch):
-    """Return Git's verbatim patch-id, or None for an empty/unhashable diff."""
+    """Return Git's verbatim patch-id, or None for an empty/unhashable diff.
+
+    The diff goes to git as bytes (a str as UTF-8): text mode would read CRLF
+    and a bare CR as LF, and write LF as CRLF on Windows, so line endings would
+    neither be kept nor hashed as git hashes them.
+    """
+    if isinstance(patch, str):
+        patch = patch.encode("utf-8")
     if not patch.strip():
         return None
     result = subprocess.run(
         ["git", "patch-id", "--verbatim"],
         input=patch,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         check=False,
     )
     if result.returncode:
-        detail = result.stderr.strip() or f"exit code {result.returncode}"
+        detail = result.stderr.decode("utf-8", "replace").strip() or f"exit code {result.returncode}"
         raise RuntimeError(f"git patch-id failed: {detail}")
     fields = result.stdout.split()
-    return fields[0] if fields else None
+    return fields[0].decode("ascii") if fields else None
 
 
 def compare_diffs(diffs):
@@ -47,16 +51,14 @@ def compare_diffs(diffs):
 
 
 def fetch_diff(repo, number):
+    """The PR's diff as gh prints it, as bytes (see `verbatim_patch_id`)."""
     result = subprocess.run(
         ["gh", "pr", "diff", str(number), "--repo", repo],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         check=False,
     )
     if result.returncode:
-        detail = result.stderr.strip() or f"exit code {result.returncode}"
+        detail = result.stderr.decode("utf-8", "replace").strip() or f"exit code {result.returncode}"
         raise RuntimeError(f"gh pr diff #{number} failed: {detail}")
     return result.stdout
 

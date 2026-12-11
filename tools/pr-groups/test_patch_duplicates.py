@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 
 import patch_duplicates
@@ -54,6 +55,18 @@ class PatchIdTests(unittest.TestCase):
             patch_duplicates.verbatim_patch_id(PATCH_OTHER),
         )
 
+
+    def test_line_endings_are_hashed_as_git_hashes_them(self):
+        # A diff is hashed as its bytes: an added line ending in CRLF is
+        # another change than one ending in LF, and the ID is the one
+        # `git patch-id --verbatim` gives for the same bytes on any OS.
+        lf = PATCH_A
+        crlf = PATCH_A.replace("+new_value()\n", "+new_value()\r\n")
+        for patch in (lf, crlf, lf.encode(), crlf.encode()):
+            raw = patch if isinstance(patch, bytes) else patch.encode()
+            git = subprocess.run(["git", "patch-id", "--verbatim"], input=raw, capture_output=True, check=True)
+            self.assertEqual(patch_duplicates.verbatim_patch_id(patch), git.stdout.split()[0].decode())
+        self.assertNotEqual(patch_duplicates.verbatim_patch_id(lf), patch_duplicates.verbatim_patch_id(crlf))
 
 class CompareTests(unittest.TestCase):
     def test_groups_matching_patch_id_candidates(self):
