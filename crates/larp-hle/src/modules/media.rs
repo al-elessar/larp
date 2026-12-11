@@ -57,11 +57,12 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             _ => s,
         }
     }
-    let path = if text
-        .as_bytes()
-        .get(..4)
-        .is_some_and(|p| is_sep(p[0]) && is_sep(p[1]) && p[2] == b'?' && is_sep(p[3]))
-    {
+    // `\\?\` and its mixed-slash spellings, or `\??\`, the NT form, which
+    // `CreateFileW` takes as it is (backslashes only): `\??\UNC\server`
+    // opens a share as `\\?\UNC\server` does.
+    let extended =
+        |p: &[u8]| (is_sep(p[0]) && is_sep(p[1]) && p[2] == b'?' && is_sep(p[3])) || p == br"\??\";
+    let path = if text.as_bytes().get(..4).is_some_and(extended) {
         let rest = &text[4..];
         if !drive(rest) {
             return Err((
@@ -598,5 +599,32 @@ mod tests {
         }
         assert!(local(&wide(r"\movies\intro.mp4")).is_ok());
         assert!(local(&wide("/movies/intro.mp4")).is_ok());
+    }
+
+    /// `\??\` is the NT form of a path, and `CreateFileW` takes it as it is:
+    /// `\??\UNC\server\share\...` opens the share, as `\\server\share\...`
+    /// does. It is refused like the `\\?\` forms, and a drive path in it
+    /// is the same file as in `\\?\`.
+    #[test]
+    fn rejects_nt_prefixed_unc_paths() {
+        for url in [
+            r"\??\UNC\server\share\video.mp4",
+            r"\??\unc\server\share\video.mp4",
+        ] {
+            assert_eq!(
+                local(&wide(url)),
+                Err(("unc".into(), "server".into())),
+                "expected NT-prefixed UNC path to be rejected: {url}"
+            );
+        }
+        // Any other NT name, such as the object root, is refused too.
+        assert_eq!(
+            local(&wide(r"\??\GLOBALROOT\Device\Mup\server\share\video.mp4")),
+            Err(("unc".into(), "GLOBALROOT".into()))
+        );
+        assert_eq!(
+            local(&wide(r"\??\C:\games\video.mp4")),
+            Ok(with_nul(&wide(r"\\?\C:\games\video.mp4")))
+        );
     }
 }
