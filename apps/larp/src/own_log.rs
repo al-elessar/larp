@@ -44,7 +44,7 @@ pub fn path(stdout: Stream, stderr: Stream, exe: &Path) -> Option<PathBuf> {
 /// Sends standard output and standard error to `logs\play.log` when
 /// [`path`] gives one, replacing an earlier file there as the launchers do.
 /// If the file cannot be made or the handles cannot be changed, the log
-/// stays where it was.
+/// stays where it was, and so does an earlier run's file.
 #[cfg(windows)]
 pub fn keep() {
     use std::io::IsTerminal;
@@ -60,8 +60,20 @@ pub fn keep() {
     match create(&log) {
         Ok(file) => {
             eprintln!("log:  {}", log.display());
-            if let Err(e) = redirect(file) {
-                eprintln!("log:  {} not kept ({e}); the log stays in this window", log.display());
+            match redirect(file) {
+                (Pointed::Both, None) => {}
+                // Now in the file, after this run's lines from the start.
+                (Pointed::Both, Some(e)) => eprintln!("log:  an earlier run's lines may follow this run's ({e})"),
+                (Pointed::OutOnly, e) => eprintln!(
+                    "log:  {} keeps standard output only ({}); tracing lines stay in this window",
+                    log.display(),
+                    e.map_or_else(String::new, |e| e.to_string())
+                ),
+                (Pointed::Neither, e) => eprintln!(
+                    "log:  {} not kept ({}); the log stays in this window",
+                    log.display(),
+                    e.map_or_else(String::new, |e| e.to_string())
+                ),
             }
         }
         Err(e) => eprintln!("log:  {} not written ({e}); the log stays in this window", log.display()),
@@ -124,12 +136,15 @@ fn point_both<H: Copy>(to: H, old_out: H, mut set: impl FnMut(Which, H) -> bool)
     }
 }
 
+/// Opens the log file for writing, making it and its folder if need be. An
+/// earlier run's file is not emptied here but by [`empty_if_taken`], once
+/// this run's output is known to go to it.
 fn create(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut file = std::fs::OpenOptions::new();
-    file.write(true).create(true).truncate(true);
+    file.write(true).create(true).truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -141,22 +156,31 @@ fn create(path: &Path) -> std::io::Result<std::fs::File> {
     file.open(path)
 }
 
+/// Empties the log file once [`point_both`] has left standard output writing
+/// to it (`Both`, or `OutOnly`), so an earlier run's lines are not mixed
+/// with this run's. When neither stream moved (`Neither`), the earlier run's
+/// log is left as it was.
+fn empty_if_taken(file: &std::fs::File, pointed: Pointed) -> std::io::Result<()> {
+    if pointed == Pointed::Neither { Ok(()) } else { file.set_len(0) }
+}
+
 /// Makes `file` the process's standard output and standard error, one handle
 /// for both so their lines keep their order. Rust's `stdout()` and
 /// `stderr()` look the handle up at each write, so every later line, the
 /// tracing ones included, goes to the file. The handle stays open for the
 /// rest of the process. If either cannot be changed, both are put back as
-/// they were and the file is closed (left open only if standard output
-/// cannot be given its old handle back).
+/// they were and the file is closed untouched (left open, and emptied, only
+/// if standard output cannot be given its old handle back). Gives where the
+/// streams were left and the first error met.
 #[cfg(windows)]
-fn redirect(file: std::fs::File) -> std::io::Result<()> {
+fn redirect(file: std::fs::File) -> (Pointed, Option<std::io::Error>) {
     use std::io::Write;
-    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
     let _ = std::io::stdout().flush();
     // SAFETY: reads the process's handle table entry; no pointers.
     let old_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-    let handle = file.into_raw_handle();
+    let handle = file.as_raw_handle();
     let mut error = None;
     let pointed = point_both(handle, old_out, |which, to| {
         let id = if which == Which::Out { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE };
@@ -168,15 +192,15 @@ fn redirect(file: std::fs::File) -> std::io::Result<()> {
         }
         ok
     });
-    match pointed {
-        Pointed::Both => return Ok(()),
-        // SAFETY: `handle` came from `into_raw_handle` above and, both
-        // standard handles being as they were, nothing else holds it.
-        Pointed::Neither => drop(unsafe { std::fs::File::from_raw_handle(handle) }),
-        // Standard output still writes to it: it stays open.
-        Pointed::OutOnly => {}
+    if let Err(e) = empty_if_taken(&file, pointed) {
+        error.get_or_insert(e);
     }
-    Err(error.unwrap_or_else(std::io::Error::last_os_error))
+    if pointed != Pointed::Neither {
+        // Standard output writes to it: it stays open for the rest of the run.
+        let _ = file.into_raw_handle();
+    }
+    // `Neither`: `file` is closed here, the earlier run's log untouched.
+    (pointed, error)
 }
 
 #[cfg(test)]
@@ -187,7 +211,7 @@ mod tests {
     use super::Stream::{Console, Elsewhere, Missing};
     #[cfg(windows)]
     use super::path;
-    use super::{Pointed, Which, create, point_both};
+    use super::{Pointed, Which, create, empty_if_taken, point_both};
     #[cfg(windows)]
     use std::path::Path;
 
@@ -278,7 +302,10 @@ mod tests {
         active.write_all(b"last line\n").unwrap();
         drop(active);
         let contents = std::fs::read(&log).unwrap();
-        drop(create(&log).unwrap());
+        // The next run, once its output goes to the file.
+        let next = create(&log).unwrap();
+        empty_if_taken(&next, Pointed::Both).unwrap();
+        drop(next);
         let next_run = std::fs::read(&log).unwrap();
         std::fs::remove_dir_all(root).unwrap();
 
@@ -295,7 +322,39 @@ mod tests {
         drop(create(&log).unwrap());
         assert!(log.is_file());
         std::fs::write(&log, b"an earlier run").unwrap();
-        drop(create(&log).unwrap());
+        let file = create(&log).unwrap();
+        empty_if_taken(&file, Pointed::Both).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&log).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_refused_switch_leaves_the_earlier_run_s_play_log_as_it_was() {
+        let root = std::env::temp_dir().join(format!("larp-own-log-kept-{}", std::process::id()));
+        let log = root.join("logs").join("play.log");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let earlier = b"an earlier run, up to its crash\n";
+        // Standard output refused, then standard error refused (standard
+        // output given its old handle back): the log stays in the console
+        // and the earlier run's file must be left for zip-logs.
+        for fail in [&[0][..], &[1]] {
+            std::fs::write(&log, earlier).unwrap();
+            let file = create(&log).unwrap();
+            let (pointed, _, _) = point_with(fail);
+            assert_eq!(pointed, Pointed::Neither, "{fail:?}");
+            empty_if_taken(&file, pointed).unwrap();
+            drop(file);
+            assert_eq!(std::fs::read(&log).unwrap(), earlier, "{fail:?}");
+        }
+        // Standard output stuck on the file: this run's lines go there, so
+        // the earlier run's are dropped rather than mixed in.
+        let file = create(&log).unwrap();
+        let (pointed, _, _) = point_with(&[1, 2]);
+        assert_eq!(pointed, Pointed::OutOnly);
+        empty_if_taken(&file, pointed).unwrap();
+        drop(file);
         assert_eq!(std::fs::read(&log).unwrap(), b"");
         let _ = std::fs::remove_dir_all(&root);
     }
