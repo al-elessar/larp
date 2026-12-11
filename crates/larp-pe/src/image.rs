@@ -180,7 +180,10 @@ impl ImageInfo {
         let delay_imports = parse_delay_imports(&file, size_of_image)?;
         let exports = parse_exports(&file, size_of_image)?;
         let tls = parse_tls(&file, &sections, data, opt.image_base(), size_of_image)?;
-        let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
+        // Shown by `larp inspect` only; the loader never reads debug data,
+        // so a debug directory or record it cannot read is no reason to
+        // refuse the image.
+        let codeview = file.pdb_info().ok().flatten().map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
             age: cv.age(),
@@ -802,5 +805,42 @@ mod tests {
         let msg = entry_rva_error(0x2001);
         assert!(msg.contains("entry point RVA 0x2001"), "{msg}");
         assert!(msg.contains("SizeOfImage 0x2000"), "{msg}");
+    }
+
+    /// `build_pe_with_export` with a debug directory (data directory 6) at
+    /// RVA 0x1100 (file 0x300) holding one CodeView entry whose data is at
+    /// file offset `pointer`; an RSDS record for `app.pdb` is at file 0x340.
+    fn build_pe_with_codeview(pointer: u32) -> Vec<u8> {
+        let mut data = build_pe_with_export(0x1100);
+        let debug_dir = 0x98 + 112 + 6 * 8;
+        data[debug_dir..debug_dir + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+        data[debug_dir + 4..debug_dir + 8].copy_from_slice(&28u32.to_le_bytes());
+        let entry = 0x300;
+        data[entry + 12..entry + 16].copy_from_slice(&2u32.to_le_bytes()); // Type: CODEVIEW
+        data[entry + 16..entry + 20].copy_from_slice(&0x20u32.to_le_bytes()); // SizeOfData
+        data[entry + 24..entry + 28].copy_from_slice(&pointer.to_le_bytes()); // PointerToRawData
+        let rsds = 0x340;
+        data[rsds..rsds + 4].copy_from_slice(b"RSDS");
+        data[rsds + 4..rsds + 20].copy_from_slice(&[0x11; 16]); // GUID
+        data[rsds + 20..rsds + 24].copy_from_slice(&7u32.to_le_bytes()); // age
+        data[rsds + 24..rsds + 32].copy_from_slice(b"app.pdb\0");
+        data
+    }
+
+    /// The CodeView record is read for `larp inspect` only; the loader never
+    /// reads debug data. A record that cannot be read leaves `codeview`
+    /// empty instead of refusing the image.
+    #[test]
+    fn unreadable_codeview_record_does_not_refuse_the_image() {
+        let info =
+            ImageInfo::parse(&build_pe_with_codeview(0x340)).expect("a readable record parses");
+        let cv = info.codeview.expect("the RSDS record is read");
+        assert_eq!(cv.pdb_path, "app.pdb");
+        assert_eq!(cv.age, 7);
+
+        let info = ImageInfo::parse(&build_pe_with_codeview(0x10000))
+            .expect("a CodeView record past the end of the file must not refuse the image");
+        assert!(info.codeview.is_none());
+        assert_eq!(info.exports.len(), 1);
     }
 }
