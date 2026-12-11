@@ -2189,6 +2189,35 @@ fn should_say_warm_start(
     hold && made > 0 && listed && (due || (drained && !said))
 }
 
+/// A batch of pipelines made after the menu's hold (the world's load, say),
+/// as its line says it: how many were made, how many of them the driver
+/// compiled and how many came from their blobs, and how long the batch took.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BatchReport {
+    made: u64,
+    compiled: u64,
+    loaded: u64,
+    secs: f64,
+}
+
+impl BatchReport {
+    /// A batch smaller than this is not said: pipelines made a few at a time
+    /// in play would fill the log.
+    const SAID_FROM: u64 = 1_000;
+
+    /// The report for a batch that just drained, or `None` for one that ended
+    /// the hold (the "every queued one is made" line says that one) or is too
+    /// small to say.
+    fn after_hold(hold: bool, made: u64, compiled: u64, loaded: u64, took: Duration) -> Option<Self> {
+        (!hold && made >= Self::SAID_FROM).then_some(Self {
+            made,
+            compiled,
+            loaded,
+            secs: took.as_secs_f64(),
+        })
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
@@ -2205,6 +2234,8 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
+        // When the batch began: the queue was last seen empty just before.
+        let mut batch_at = Instant::now();
         let mut shown: Option<(u64, u64, bool)> = None;
         let started = Instant::now();
         let mut warm_at: Option<Instant> = None;
@@ -2306,6 +2337,18 @@ fn progress() {
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    // A long batch after the menu (the world's load) gets its
+                    // own line at info: without it only the debug-level "host
+                    // pipelines: all made" says that it ended (#4508).
+                    if let Some(batch) = BatchReport::after_hold(hold, made, compiled, loaded, batch_at.elapsed()) {
+                        tracing::info!(
+                            made = batch.made,
+                            created_without_blob = batch.compiled,
+                            loaded_with_blob = batch.loaded,
+                            secs = format_args!("{:.1}", batch.secs),
+                            "pipelines: a batch queued after the menu is made"
+                        );
+                    }
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -2314,8 +2357,8 @@ fn progress() {
                     }
                     continue;
                 }
-            } else {
-                empty_since = None;
+            } else if empty_since.take().is_some() {
+                batch_at = Instant::now();
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
@@ -3331,6 +3374,21 @@ mod tests {
         assert!(!should_say_warm_start(true, 10, true, false, false, false));
         assert!(!should_say_warm_start(false, 10, true, true, false, false));
         assert!(!should_say_warm_start(true, 0, true, true, true, false));
+    }
+
+    #[test]
+    fn a_long_batch_after_the_menu_is_said_and_the_held_one_is_not() {
+        let took = Duration::from_millis(630_500);
+        // The world's load in #4508: about 22,500 made after the hold, in 10.5 minutes.
+        assert_eq!(
+            BatchReport::after_hold(false, 22_500, 22_400, 100, took),
+            Some(BatchReport { made: 22_500, compiled: 22_400, loaded: 100, secs: 630.5 })
+        );
+        // The batch that ends the hold has its own line.
+        assert_eq!(BatchReport::after_hold(true, 60_621, 58_517, 86, took), None);
+        // A few made in play are not said; a thousand are.
+        assert_eq!(BatchReport::after_hold(false, 999, 999, 0, took), None);
+        assert!(BatchReport::after_hold(false, 1_000, 0, 1_000, took).is_some());
     }
 
     #[test]
