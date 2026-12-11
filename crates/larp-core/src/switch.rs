@@ -66,15 +66,21 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
 }
 
 /// Read an opt-in switch that is enabled only by `word`. The usual off words
-/// disable it; case and surrounding whitespace are ignored, and unknown
-/// values are ignored with a warning.
+/// disable it; case, surrounding whitespace and one pair of surrounding
+/// double quotes are ignored, as for [`on`], and unknown values are ignored
+/// with a warning.
 pub fn exact_on(name: &str, word: &str) -> bool {
     exact_on_in(name, std::env::var_os(name).as_deref(), word)
 }
 
 fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
     let accepted = [word, "0", "off", "false", "no"];
-    word_in(name, value, &accepted).is_some_and(|found| found.eq_ignore_ascii_case(word))
+    // A value that is not text goes to `word_in` as it is, which warns.
+    let unquoted = value
+        .and_then(OsStr::to_str)
+        .map(|text| OsStr::new(unquoted_once(text)));
+    word_in(name, unquoted.or(value), &accepted)
+        .is_some_and(|found| found.eq_ignore_ascii_case(word))
 }
 
 /// What a switch's raw value says.
@@ -235,6 +241,18 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn exact_on_ignores_one_pair_of_quotes_as_a_switch_does() {
+        // `set LARP_ASK_WHY="1"` stores `"1"`, as for any other switch.
+        let on = |value: &str| exact_on_in("LARP_TEST", Some(OsStr::new(value)), "1");
+        assert!(on("\"1\""));
+        assert!(on(" \" 1 \" "));
+        assert!(!on("\"0\""));
+        assert!(!on("\"\""));
+        assert!(!on("\"1"));
+        assert!(!on("\"\"1\"\""));
     }
 
     #[test]
