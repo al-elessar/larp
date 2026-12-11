@@ -589,16 +589,31 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     })
 }
 
-/// The menu's own file as key and value.
+/// The menu's own file as key and value, for reading: one that cannot be
+/// read has none.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
-    let text = read_text(&menu_path(settings)).unwrap_or_default();
-    text.lines()
+    read_menu_values(settings).unwrap_or_default()
+}
+
+/// The menu's own file as key and value, for writing back: one that is not
+/// there has none, and one that is there but cannot be read is an error, so
+/// that it is not written anew without its keys.
+fn read_menu_values(
+    settings: &Path,
+) -> std::io::Result<std::collections::BTreeMap<String, String>> {
+    let text = match read_text(&menu_path(settings)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
         .filter_map(|l| {
             let (k, v) = l.split_once('=')?;
             Some((k.trim().to_owned(), v.trim().to_owned()))
         })
         .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .collect()
+        .collect())
 }
 
 /// A value of the menu's own file beside `settings`.

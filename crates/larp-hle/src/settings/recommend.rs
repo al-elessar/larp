@@ -412,7 +412,7 @@ pub fn apply_to_files(settings: &Path, changes: &[Change]) -> std::io::Result<us
         Err(e) => return Err(e),
     };
     let mut file = file::File::parse(&text);
-    let mut menu = super::menu_values(settings);
+    let mut menu = super::read_menu_values(settings)?;
     let mut n = 0;
     for c in changes.iter().filter(|c| c.fixed.is_none()) {
         match c.line.place {
@@ -1031,6 +1031,47 @@ mod tests {
             live: false,
             applied: false,
         }
+    }
+
+    /// The menu's own file is there but cannot be read (held by a program
+    /// that shares it only for deletion): neither `larp recommend --apply`
+    /// nor a menu change writes it anew from nothing, and once it reads, a
+    /// change goes in among its other keys.
+    #[cfg(windows)]
+    #[test]
+    fn a_menu_file_that_cannot_be_read_is_not_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 4;
+        let dir = std::env::temp_dir().join(format!("larp-menu-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        let settings_text = "[picture]\nmotion_blur = off\n";
+        std::fs::write(&settings, settings_text).expect("written");
+        let menu_file = dir.join("menu_style.ini");
+        let original = "console = series-x\nstyle = new\n";
+        std::fs::write(&menu_file, original).expect("written");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(&menu_file)
+            .expect("held");
+        let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None);
+        let applied = apply_to_files(&settings, &changes(&p, &nothing_set));
+        let mut s = state_in(&dir);
+        menu::set_value(&mut s, "see", Some("50"));
+        drop(held);
+        let kept = std::fs::read_to_string(&menu_file).unwrap_or_default();
+        let settings_kept = std::fs::read_to_string(&settings).unwrap_or_default();
+        menu::set_value(&mut s, "see", Some("60"));
+        let after = std::fs::read_to_string(&menu_file).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, original, "the unread menu file was replaced");
+        assert!(applied.is_err(), "{applied:?}");
+        assert_eq!(
+            settings_kept, settings_text,
+            "settings.ini was changed without the menu file"
+        );
+        assert_eq!(after, "console = series-x\nsee = 60\nstyle = new\n");
     }
 
     #[test]

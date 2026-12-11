@@ -188,11 +188,6 @@ pub(super) struct Menu {
     pub(super) prompt_due: bool,
 }
 
-/// The menu's own file as it stands: read once, then as changed.
-fn values(s: &State) -> std::collections::BTreeMap<String, String> {
-    s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
-}
-
 /// A value of the menu's own file.
 pub(super) fn value(s: &State, key: &str) -> Option<String> {
     match &s.menu.values {
@@ -201,9 +196,22 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
+/// A value of the menu's own file set (`None`: taken out) and the file
+/// written: read once, then as changed. A file that is there but cannot be
+/// read is left as it is, the change neither written nor kept.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
-    let mut v = values(s);
+    let mut v = match &s.menu.values {
+        Some(v) => v.clone(),
+        None => match super::read_menu_values(&s.path) {
+            Ok(v) => v,
+            Err(e) => {
+                println!(
+                    "settings       menu: menu file not written: it could not be read ({e}), and writing would replace it"
+                );
+                return;
+            }
+        },
+    };
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
