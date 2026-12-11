@@ -97,6 +97,32 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(rows[0]["shared_used_mb"], 512)
         self.assertEqual(rows[0]["shared_budget_mb"], 16384)
 
+    def test_wrapped_card_lines_with_their_log_prefix_are_rejoined(self):
+        # In a real log each line carries tracing's timestamp, level and target, which pushes the card-time and
+        # card-memory phrases across column 80: the first chunk then holds only part of the phrase.
+        prefix = "2026-12-10T07:00:05.123456Z  INFO larp_gpu::{}: "
+        marker = (prefix.format("host") + "times between presents over 60 frames: median 20, 95th percentile 30, "
+                  "longest 30; change from one to the next: median 0 ms, 95th percentile 2, largest 20")
+        fps = prefix.format("host") + "50 fps, 20 ms/frame, 8 draws/frame; dropped per frame: 0"
+        memory = (prefix.format("host") + "  card memory, the system's count: the card's own in use 4096 MB of a "
+                  "budget of 8192 MB, the PC's shared with the card in use 512 MB of 16384 MB")
+        card = (prefix.format("cardzones") + "the card's time by what ran (LARP_CARD_TIMES), per frame over 60 "
+                "frames: graphics queue 23 ms in 4 kinds, compute queue 1.50 ms in 2 kinds")
+
+        def hard(line, width):
+            return [line[i:i + width] for i in range(0, len(line), width)]
+
+        for width in (80, 81, 82, 83, 120):
+            with self.subTest(width=width):
+                rows = list(frame_report.windows(hard(marker, width) + [fps] + hard(memory, width)
+                                                 + hard(card, width)))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["gpu"], 23)
+                self.assertEqual(rows[0]["vram_used_mb"], 4096)
+                self.assertEqual(rows[0]["vram_budget_mb"], 8192)
+                self.assertEqual(rows[0]["shared_used_mb"], 512)
+                self.assertEqual(rows[0]["shared_budget_mb"], 16384)
+
     def test_offsets_midnight_fraction_and_exclusive_end(self):
         lines = []
         for stamp in [

@@ -160,7 +160,10 @@ def _join_needs_space(previous, physical):
 
 
 def _joins(logical, previous, physical):
-    return bool(physical.strip() and not _starts_new_line(physical) and _relevant(logical)
+    # Relevance is judged on the line as joined: the log prefix (time, level, target) can push the phrase that
+    # makes a line relevant across the break, so the first chunk holds only part of it.
+    joined = logical + (" " if _join_needs_space(previous, physical) else "") + physical
+    return bool(physical.strip() and not _starts_new_line(physical) and _relevant(joined)
                 and (len(previous) >= 79 or _incomplete(logical)
                      or any(fragment in physical for fragment in _CONTINUATION_FRAGMENTS)))
 
